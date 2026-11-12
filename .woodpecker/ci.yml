@@ -1,0 +1,15 @@
+# Runs checks and tests on pushes and pull requests.
+when:
+  - event: push
+    branch: main
+  - event: pull_request
+
+steps:
+  test:
+    image: docker.io/golang:1.26
+    commands:
+      - go mod tidy
+      - git diff --exit-code go.mod go.sum
+      - go vet ./...
+      - go test ./...
+      - go build -o container-mcp-server .
