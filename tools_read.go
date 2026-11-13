@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -124,4 +127,55 @@ func imageList(ctx context.Context, req *mcp.CallToolRequest, in imageListIn) (*
 		return nil, textOut{}, err
 	}
 	return nil, out, nil
+}
+
+// configReport renders the effective security configuration. Bind host sides
+// are deliberately omitted (the instructions' rule: agent-side mount points
+// only); the allow-lists are shown because policy errors already carry
+// translated host paths, so listing them leaks nothing new and saves the
+// agent blind probing.
+func configReport() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "backend: %s\n", cli)
+	fmt.Fprintf(&b, "read-only mode: %t\n", readOnlyMode())
+	if len(binds) > 0 {
+		mounts := make([]string, 0, len(binds))
+		for _, bind := range binds {
+			mounts = append(mounts, bind.from)
+		}
+		fmt.Fprintf(&b, "bind mounts (agent view): %s\n", strings.Join(mounts, ", "))
+	} else {
+		b.WriteString("bind mounts: none\n")
+	}
+	joinList := func(v string) string {
+		if v == "" {
+			return "(unset)"
+		}
+		return v
+	}
+	fmt.Fprintf(&b, "allowed roots: %s\n", joinList(os.Getenv("CONTAINER_MCP_ALLOWED_ROOTS")))
+	fmt.Fprintf(&b, "allowed mounts: %s\n", joinList(os.Getenv("CONTAINER_MCP_ALLOWED_MOUNTS")))
+	fmt.Fprintf(&b, "allowed images: %s\n", joinList(os.Getenv("CONTAINER_MCP_ALLOWED_IMAGES")))
+	fmt.Fprintf(&b, "env inherit allow-list: %s\n", joinList(os.Getenv("CONTAINER_MCP_ENV_INHERIT")))
+	fmt.Fprintf(&b, "expose env: %t\n", strings.EqualFold(strings.TrimSpace(os.Getenv("CONTAINER_MCP_EXPOSE_ENV")), "true") ||
+		os.Getenv("CONTAINER_MCP_EXPOSE_ENV") == "1")
+	return b.String()
+}
+
+// doctor reports the backend runtime status (docker info / container system
+// status) plus the effective MCP configuration, so an agent can inspect the
+// policy instead of probing it with failing calls.
+func doctor(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, textOut, error) {
+	var b strings.Builder
+	b.WriteString(configReport())
+	fmt.Fprintf(&b, "runtime:\n")
+	if version, _, err := runCLI(ctx, cli, commandTimeout, "--version"); err == nil {
+		fmt.Fprintf(&b, "  version: %s\n", strings.TrimSpace(version))
+	}
+	if status, _, err := runCLI(ctx, cli, commandTimeout, cli.statusArgs()...); err == nil {
+		fmt.Fprintf(&b, "  status: %s", status)
+	} else {
+		fmt.Fprintf(&b, "  status: unavailable (%v)\n", err)
+	}
+	return nil, textOut{Output: b.String()}, nil
 }

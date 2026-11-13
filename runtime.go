@@ -192,6 +192,23 @@ func (b backend) rmContainerArgs(force bool) []string {
 	return args
 }
 
+// statusArgs maps the runtime status command: docker `info`, Apple
+// `container system status`.
+func (b backend) statusArgs() []string {
+	if b == backendContainer {
+		return []string{"system", "status"}
+	}
+	return []string{"info"}
+}
+
+// pullArgs maps image pulling: docker `pull`, Apple `image pull`.
+func (b backend) pullArgs() []string {
+	if b == backendContainer {
+		return []string{"image", "pull"}
+	}
+	return []string{"pull"}
+}
+
 // imageRmArgs: docker `rmi`, Apple `image rm`.
 func (b backend) imageRmArgs(force bool) []string {
 	args := []string{"rmi"}

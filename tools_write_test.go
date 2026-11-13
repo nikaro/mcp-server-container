@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -14,8 +15,18 @@ import (
 // exercised without a real container runtime.
 func fakeCLI(t *testing.T) {
 	t.Helper()
+	installFakeCLI(t, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+}
+
+// fakeCLIErr installs stand-ins that exit 1 and print the given stderr.
+func fakeCLIErr(t *testing.T, stderr string) {
+	t.Helper()
+	installFakeCLI(t, "#!/bin/sh\nprintf '%s' "+strconv.Quote(stderr)+" >&2\nexit 1\n")
+}
+
+func installFakeCLI(t *testing.T, script string) {
+	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
 	for _, name := range []string{backendDocker.binary(), backendContainer.binary()} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -49,7 +60,7 @@ func TestCommandSeparator(t *testing.T) {
 		t.Run(string(b)+"/run", func(t *testing.T) {
 			cli = b
 			_, out, err := containerRun(context.Background(), nil,
-				runIn{Image: "alpine:latest", Rm: true, Command: []string{"echo", "hi"}})
+				runIn{runSpec: runSpec{Image: "alpine:latest", Command: []string{"echo", "hi"}}, Rm: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,16 +92,167 @@ func TestCommandSeparator(t *testing.T) {
 	}
 }
 
-// TestCommandFlagInjectionRejected covers the validation that backs the
-// README claim that positional values starting with '-' are rejected: the
-// command array is the one positional that reaches the CLI as-is.
-func TestCommandFlagInjectionRejected(t *testing.T) {
-	if _, _, err := containerRun(context.Background(), nil,
-		runIn{Image: "alpine:latest", Command: []string{"--privileged"}}); err == nil {
-		t.Error("containerRun: expected command element starting with '-' to be rejected")
+// TestCommandDashElementsPassthrough pins the passthrough semantics of the
+// command payload: dash-prefixed elements like sh's `-c` must reach the CLI
+// argv verbatim (docker: after the `--` separator; Apple: the CLI declares
+// the command argument with captureForPassthrough), so compound commands
+// such as `sh -c` are not blocked at the MCP layer.
+func TestCommandDashElementsPassthrough(t *testing.T) {
+	fakeCLI(t)
+
+	for _, b := range []backend{backendDocker, backendContainer} {
+		t.Run(string(b)+"/run", func(t *testing.T) {
+			cli = b
+			_, out, err := containerRun(context.Background(), nil,
+				runIn{runSpec: runSpec{Image: "alpine:latest", Command: []string{"sh", "-c", "echo hi"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"run", "alpine:latest"}
+			if b == backendDocker {
+				want = append(want, "--")
+			}
+			want = append(want, "sh", "-c", "echo hi")
+			if got := argv(t, out.Output); !slices.Equal(got, want) {
+				t.Errorf("argv = %q, want %q", got, want)
+			}
+		})
+		t.Run(string(b)+"/exec", func(t *testing.T) {
+			cli = b
+			_, out, err := containerExec(context.Background(), nil,
+				execIn{Name: "c1", Command: []string{"sh", "-c", "echo hi"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"exec", "c1"}
+			if b == backendDocker {
+				want = append(want, "--")
+			}
+			want = append(want, "sh", "-c", "echo hi")
+			if got := argv(t, out.Output); !slices.Equal(got, want) {
+				t.Errorf("argv = %q, want %q", got, want)
+			}
+		})
 	}
-	if _, _, err := containerExec(context.Background(), nil,
-		execIn{Name: "c1", Command: []string{"--privileged"}}); err == nil {
-		t.Error("containerExec: expected command element starting with '-' to be rejected")
+}
+
+// TestContainerCreateArgv pins the create subcommand and flag mapping for
+// both backends; create never gets -d/--rm/-i/-t.
+func TestContainerCreateArgv(t *testing.T) {
+	fakeCLI(t)
+
+	for _, b := range []backend{backendDocker, backendContainer} {
+		t.Run(string(b), func(t *testing.T) {
+			cli = b
+			_, out, err := containerCreate(context.Background(), nil,
+				createIn{runSpec: runSpec{
+					Image: "alpine:latest", Name: "c1", Env: []string{"A=b"},
+					ReadOnly: true, Command: []string{"sh", "-c", "echo"},
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"create", "--name", "c1", "-e", "A=b", "--read-only", "alpine:latest"}
+			if b == backendDocker {
+				want = append(want, "--")
+			}
+			want = append(want, "sh", "-c", "echo")
+			if got := argv(t, out.Output); !slices.Equal(got, want) {
+				t.Errorf("argv = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestImagePullArgv pins the pull subcommand mapping: docker `pull`, Apple
+// `image pull`.
+func TestImagePullArgv(t *testing.T) {
+	fakeCLI(t)
+
+	for _, b := range []backend{backendDocker, backendContainer} {
+		t.Run(string(b), func(t *testing.T) {
+			cli = b
+			_, out, err := imagePull(context.Background(), nil, pullIn{Image: "alpine:latest"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"pull", "alpine:latest"}
+			if b == backendContainer {
+				want = []string{"image", "pull", "alpine:latest"}
+			}
+			if got := argv(t, out.Output); !slices.Equal(got, want) {
+				t.Errorf("argv = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestContainerRmRunningMessage rewrites the CLI's raw running-removal error
+// into an actionable message pointing at force=true.
+func TestContainerRmRunningMessage(t *testing.T) {
+	for _, stderr := range []string{
+		`invalidState: "container is running and can not be deleted"`,                                            // apple
+		"You cannot remove a running container c1. Stop the container before attempting removal or force remove", // docker
+	} {
+		fakeCLIErr(t, stderr)
+		_, _, err := containerRm(context.Background(), nil, rmIn{Name: "c1"})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "force=true") {
+			t.Fatalf("error should suggest force=true, got: %v", err)
+		}
+	}
+}
+
+// TestContainerStartAutoRemovedHint explains a not-found start when the
+// container was created with rm=true (auto-removed on stop).
+func TestContainerStartAutoRemovedHint(t *testing.T) {
+	fakeCLIErr(t, `container with ID c1 not found`)
+	cli = backendContainer
+
+	rmCreated.Store("c1", struct{}{})
+	t.Cleanup(func() { rmCreated.Delete("c1") })
+
+	_, _, err := containerStart(context.Background(), nil, nameIn{Name: "c1"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "created with rm=true") {
+		t.Fatalf("error should explain auto-removal, got: %v", err)
+	}
+
+	// An untracked name keeps the CLI's own error.
+	_, _, err = containerStart(context.Background(), nil, nameIn{Name: "other"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "created with rm=true") {
+		t.Fatalf("untracked container must not get the rm=true hint, got: %v", err)
+	}
+}
+
+// TestImageBuildContextValidated covers the pre-flight stat that replaces
+// the raw CLI chdir error for a missing context.
+func TestImageBuildContextValidated(t *testing.T) {
+	fakeCLI(t)
+	cli = backendContainer
+	binds = nil
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, _, err := imageBuild(context.Background(), nil, buildIn{Context: missing}); err == nil {
+		t.Fatal("expected error for missing build context")
+	} else if !strings.Contains(err.Error(), "build context") {
+		t.Fatalf("error should name the build context, got: %v", err)
+	}
+
+	file := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := imageBuild(context.Background(), nil, buildIn{Context: file}); err == nil {
+		t.Fatal("expected error for non-directory build context")
+	} else if !strings.Contains(err.Error(), "is not a directory") {
+		t.Fatalf("error should say the context is not a directory, got: %v", err)
 	}
 }

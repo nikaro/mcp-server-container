@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -151,5 +152,154 @@ func TestRedactEnvJSON(t *testing.T) {
 	t.Setenv("CONTAINER_MCP_EXPOSE_ENV", "true")
 	if got := redactEnvJSON(raw); !strings.Contains(got, "abc123") {
 		t.Fatal("EXPOSE_ENV=true should leave output untouched")
+	}
+}
+
+func TestCanonicalPath(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := canonicalPath(link); got != real {
+		t.Fatalf("canonicalPath(%q) = %q, want %q", link, got, real)
+	}
+	// A not-yet-existing leaf still resolves through the symlinked ancestor.
+	got := canonicalPath(filepath.Join(link, "sub", "ctx"))
+	if want := filepath.Join(real, "sub", "ctx"); got != want {
+		t.Fatalf("canonicalPath of non-existent leaf = %q, want %q", got, want)
+	}
+}
+
+// TestSymlinkedPathsConverge pins the fix for the inconsistent/bypassable
+// sensitive-path check: the same directory reachable through a symlink must
+// produce the same policy verdict under every spelling.
+func TestSymlinkedPathsConverge(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "data")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "view")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	binds = nil
+
+	// hostPath canonicalizes both spellings onto one path.
+	realHost, err := hostPath(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkHost, err := hostPath(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if realHost != linkHost {
+		t.Fatalf("spellings must converge: %q vs %q", realHost, linkHost)
+	}
+
+	// An allowed root configured through the symlinked spelling also covers
+	// the real path, and vice versa.
+	t.Setenv("CONTAINER_MCP_ALLOWED_ROOTS", link)
+	for _, p := range []string{realHost, linkHost} {
+		if err := checkWithinAllowedRoots("ctx", p); err != nil {
+			t.Errorf("path %q rejected under symlinked root: %v", p, err)
+		}
+	}
+	t.Setenv("CONTAINER_MCP_ALLOWED_ROOTS", real)
+	for _, p := range []string{realHost, linkHost} {
+		if err := checkWithinAllowedRoots("ctx", p); err != nil {
+			t.Errorf("path %q rejected under real root: %v", p, err)
+		}
+	}
+
+	// Outside every root, both spellings are rejected identically.
+	t.Setenv("CONTAINER_MCP_ALLOWED_ROOTS", filepath.Join(base, "elsewhere"))
+	for _, p := range []string{realHost, linkHost} {
+		if err := checkWithinAllowedRoots("ctx", p); err == nil {
+			t.Errorf("path %q outside all roots must be rejected", p)
+		}
+	}
+}
+
+// TestWorkspaceBindTargetTrusted covers the implicit trust rule: paths under
+// a --bind target are the agent's own working area, so they pass the
+// sensitive-path deny and the allowed-roots/allowed-mounts confinement
+// regardless of configuration.
+func TestWorkspaceBindTargetTrusted(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "session")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binds = []pathBind{{from: "/workspace", to: canonicalPath(ws)}}
+	defer func() { binds = nil }()
+
+	// A root that deliberately excludes the workspace.
+	t.Setenv("CONTAINER_MCP_ALLOWED_ROOTS", filepath.Join(base, "allowed"))
+	if err := os.MkdirAll(filepath.Join(base, "allowed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// No ALLOWED_MOUNTS: host mounts outside the workspace stay denied.
+	t.Setenv("CONTAINER_MCP_ALLOWED_MOUNTS", "")
+
+	wsCtx, err := hostPath("/workspace/ctx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNotDenied("build context", wsCtx); err != nil {
+		t.Errorf("workspace path must pass the sensitive-path deny: %v", err)
+	}
+	if err := checkWithinAllowedRoots("build context", wsCtx); err != nil {
+		t.Errorf("workspace path must pass allowed-roots: %v", err)
+	}
+	if err := validateBindSource("/workspace/ctx"); err != nil {
+		t.Errorf("workspace mount source must be allowed: %v", err)
+	}
+
+	// Outside the workspace the rules still bite.
+	other, err := hostPath(filepath.Join(base, "other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWithinAllowedRoots("build context", other); err == nil {
+		t.Error("non-workspace path outside allowed roots must be rejected")
+	}
+	if err := validateBindSource(other); err == nil {
+		t.Error("non-workspace mount source without ALLOWED_MOUNTS must be rejected")
+	}
+}
+
+func TestConfigReport(t *testing.T) {
+	cli = backendContainer
+	t.Setenv("CONTAINER_MCP_ALLOWED_ROOTS", "/srv/root1:/srv/root2")
+	t.Setenv("CONTAINER_MCP_READ_ONLY", "true")
+	binds = []pathBind{{from: "/workspace", to: "/tmp/session"}}
+	defer func() { binds = nil }()
+
+	out := configReport()
+	for _, want := range []string{
+		"backend: container",
+		"read-only mode: true",
+		"bind mounts (agent view): /workspace",
+		"allowed roots: /srv/root1:/srv/root2",
+		"allowed mounts: (unset)",
+		"allowed images: (unset)",
+		"expose env: false",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("config report missing %q:\n%s", want, out)
+		}
+	}
+	// Host-side bind paths stay hidden.
+	if strings.Contains(out, "/tmp/session") {
+		t.Error("config report must not leak host-side bind paths")
 	}
 }

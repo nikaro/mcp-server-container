@@ -59,9 +59,26 @@ func setBind(specs string) error {
 		default:
 			host, _ = os.Getwd()
 		}
-		binds = append(binds, pathBind{from: container, to: host})
+		binds = append(binds, pathBind{from: container, to: canonicalPath(host)})
 	}
 	return nil
+}
+
+// canonicalPath resolves symlinks in p. The path may not exist yet (e.g. a
+// fresh build context): the deepest existing ancestor is resolved and the
+// non-existent tail appended verbatim. Paths are canonicalized before every
+// policy check so that spellings like /var vs /private/var (macOS) cannot
+// produce different verdicts or bypass a sensitive-path deny.
+func canonicalPath(p string) string {
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	dir, file := filepath.Split(p)
+	if dir == p || file == "" {
+		return p
+	}
+	return filepath.Join(canonicalPath(dir), file)
 }
 
 // serverOptions announces active path translation in the MCP instructions.
@@ -78,7 +95,8 @@ func serverOptions() *mcp.ServerOptions {
 		// as the server summary in their system prompt.
 		opts.Instructions = "Container MCP server; tool path arguments are transparently translated from the agent's view of the filesystem to the host view.\n" +
 			"Mount points: " + strings.Join(roots, ", ") +
-			". Always pass paths as you see them; host-side paths are not exposed."
+			". Always pass paths as you see them; host-side paths are not exposed.\n" +
+			"Paths under a mount point are trusted as build contexts, Dockerfiles, env files and bind-mount sources."
 	}
 	return opts
 }
@@ -94,8 +112,9 @@ func translatePath(abs string) string {
 	return abs
 }
 
-// hostPath resolves an input path to an absolute host-side path: expand ~,
-// make absolute, then translate through the binds.
+// hostPath resolves an input path to an absolute, canonical host-side path:
+// expand ~, make absolute, translate through the binds, then resolve
+// symlinks so every policy check sees one spelling of the same directory.
 func hostPath(p string) (string, error) {
 	p, err := expandHome(p)
 	if err != nil {
@@ -105,7 +124,7 @@ func hostPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return translatePath(abs), nil
+	return canonicalPath(translatePath(abs)), nil
 }
 
 func expandHome(p string) (string, error) {
@@ -151,8 +170,8 @@ func rejectFlags(name string, values []string) error {
 	return nil
 }
 
-// allowedRoots returns CONTAINER_MCP_ALLOWED_ROOTS as absolute paths, or nil
-// when unset (no confinement).
+// allowedRoots returns CONTAINER_MCP_ALLOWED_ROOTS as canonical absolute
+// paths, or nil when unset (no confinement).
 func allowedRoots() []string {
 	v := os.Getenv("CONTAINER_MCP_ALLOWED_ROOTS")
 	if v == "" {
@@ -161,16 +180,34 @@ func allowedRoots() []string {
 	var roots []string
 	for _, a := range filepath.SplitList(v) {
 		if aAbs, err := filepath.Abs(a); err == nil {
-			roots = append(roots, aAbs)
+			roots = append(roots, canonicalPath(aAbs))
 		}
 	}
 	return roots
 }
 
+// isWorkspaceRoot reports whether abs lies under a bind target. Bind targets
+// are explicitly configured by the operator as the agent's working area: the
+// agent already owns that host data through its own mount, so paths there are
+// trusted as build contexts, Dockerfiles, env files and bind-mount sources
+// even when they fall under a sensitive prefix or outside CONTAINER_MCP_ALLOWED_ROOTS.
+func isWorkspaceRoot(abs string) bool {
+	for _, b := range binds {
+		if abs == b.to || strings.HasPrefix(abs, b.to+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkWithinAllowedRoots requires an absolute host path to lie inside
 // CONTAINER_MCP_ALLOWED_ROOTS when that variable is set. Applied to build
 // contexts, Dockerfile paths and env files — the inputs that read host data.
+// Bind targets are implicitly allowed: the operator pointed the agent there.
 func checkWithinAllowedRoots(kind, abs string) error {
+	if isWorkspaceRoot(abs) {
+		return nil
+	}
 	roots := allowedRoots()
 	if len(roots) == 0 {
 		return nil
@@ -180,11 +217,11 @@ func checkWithinAllowedRoots(kind, abs string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%s %s is outside CONTAINER_MCP_ALLOWED_ROOTS", kind, abs)
+	return fmt.Errorf("%s %s is outside CONTAINER_MCP_ALLOWED_ROOTS (configured roots: %s)", kind, abs, strings.Join(roots, string(os.PathListSeparator)))
 }
 
-// allowedMounts returns CONTAINER_MCP_ALLOWED_MOUNTS as absolute host
-// prefixes that may be used as bind-mount sources. When unset, host bind
+// allowedMounts returns CONTAINER_MCP_ALLOWED_MOUNTS as canonical absolute
+// host prefixes that may be used as bind-mount sources. When unset, host bind
 // mounts are denied entirely (named volumes stay allowed): an agent running
 // in a container must not be able to mount arbitrary host directories
 // through this server.
@@ -196,7 +233,7 @@ func allowedMounts() []string {
 	var roots []string
 	for _, a := range filepath.SplitList(v) {
 		if aAbs, err := filepath.Abs(a); err == nil {
-			roots = append(roots, aAbs)
+			roots = append(roots, canonicalPath(aAbs))
 		}
 	}
 	return roots
@@ -204,10 +241,12 @@ func allowedMounts() []string {
 
 // deniedHostPaths are host prefixes that must never be mounted into a
 // container or read as env files, even when they sit under an allowed mount
-// root: they contain credentials, sockets or the whole system. Home-relative
-// entries are resolved against the server's home at startup.
+// root: they contain credentials, sockets or the whole system. Entries are
+// canonicalized (e.g. /var/run → /private/var/run on macOS) so they match the
+// canonical check paths. Home-relative entries are resolved against the
+// server's home at startup.
 func deniedHostPaths() []string {
-	denied := []string{
+	list := []string{
 		"/etc", "/var/run", "/run", "/dev", "/proc", "/sys", "/boot",
 		"/System", "/Library", "/private", "/opt",
 	}
@@ -216,14 +255,22 @@ func deniedHostPaths() []string {
 			".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker",
 			".container", ".config", ".local/share/keychains",
 		} {
-			denied = append(denied, filepath.Join(home, rel))
+			list = append(list, filepath.Join(home, rel))
 		}
 	}
-	return denied
+	for i, d := range list {
+		list[i] = canonicalPath(d)
+	}
+	return list
 }
 
 // checkNotDenied rejects absolute host paths under a sensitive prefix.
+// Bind targets are exempt: the operator explicitly designated them as the
+// agent's working area.
 func checkNotDenied(kind, abs string) error {
+	if isWorkspaceRoot(abs) {
+		return nil
+	}
 	for _, d := range deniedHostPaths() {
 		if abs == d || strings.HasPrefix(abs, d+string(os.PathSeparator)) {
 			return fmt.Errorf("%s %s is a sensitive host path and is always denied", kind, abs)
@@ -240,6 +287,9 @@ func validateBindSource(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid mount source %q: %w", raw, err)
 	}
+	if isWorkspaceRoot(abs) {
+		return nil
+	}
 	if err := checkNotDenied("mount source", abs); err != nil {
 		return err
 	}
@@ -252,7 +302,7 @@ func validateBindSource(raw string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("mount source %s is outside CONTAINER_MCP_ALLOWED_MOUNTS", abs)
+	return fmt.Errorf("mount source %s is outside CONTAINER_MCP_ALLOWED_MOUNTS (configured mounts: %s)", abs, strings.Join(allowed, string(os.PathListSeparator)))
 }
 
 // isHostPathLike reports whether a volume/mount source refers to a host path

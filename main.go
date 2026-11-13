@@ -94,12 +94,17 @@ func main() {
 		Description: "List local images. format=table (default)|json.",
 		Annotations: readOnly(),
 	}, imageList)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "doctor",
+		Description: "Show the backend runtime status (docker info / container system status) and the effective configuration: allowed roots and mounts, image allow-list, env-inherit list, modes, bind mount points.",
+		Annotations: readOnly(),
+	}, doctor)
 
 	if !readOnlyMode() {
 		mcp.AddTool(server, &mcp.Tool{
 			Name: "image_build",
 			Description: `Build an image from a build context directory (Dockerfile or Containerfile inside it).
-context and dockerfile must stay inside CONTAINER_MCP_ALLOWED_ROOTS when set; paths are translated through --bind first.
+context and dockerfile must stay inside CONTAINER_MCP_ALLOWED_ROOTS when set (paths under a --bind mount point are always allowed); paths are translated through --bind first.
 tags (repeatable), buildArgs (key=value; a bare key would inherit a host variable and is rejected unless allow-listed in CONTAINER_MCP_ENV_INHERIT), target, platform, noCache, pull, quiet.`,
 		}, imageBuild)
 		mcp.AddTool(server, &mcp.Tool{
@@ -130,6 +135,14 @@ Prefer detach=true for long-running services; a foreground run is bounded by a t
 			Description: "Remove a local image. force=true removes it even if containers use it.",
 			Annotations: destructive(),
 		}, imageRm)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "container_create",
+			Description: `Create a stopped container from an image without running it (same options as container_run minus detach/rm/interactive/tty); start it later with container_start. Same guardrails as container_run.`,
+		}, containerCreate)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "image_pull",
+			Description: `Pull an image into the local store without creating or starting anything. Same image allow-list as container_run (CONTAINER_MCP_ALLOWED_IMAGES).`,
+		}, imagePull)
 	}
 
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {

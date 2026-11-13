@@ -25,15 +25,21 @@ through logs/exec/inspect.
 ## Security
 
 All arguments are passed as a real argv (no shell), `--` separates command
-arguments, and positional values starting with `-` are rejected. On top of that:
+arguments, and `-`-prefixed positionals (names, images, tags, publish/label
+specs, ...) are rejected. The command payload itself is the exception: it
+reaches the CLI verbatim (docker via the `--` separator; the Apple container CLI
+declares it as a passthrough argument), so compound commands like `sh -c` work.
+Paths are canonicalized (symlinks resolved) before every policy check, so the
+same directory always gets the same verdict under any spelling. On top of that:
 
 - **Host bind mounts are denied by default.** `-v /host/path:/x` and
   `--mount type=bind,source=/host/path,...` are rejected unless the source is
-  under `CONTAINER_MCP_ALLOWED_MOUNTS`. Named volumes (`name:/path`) and
-  anonymous volumes are always allowed. On top of the allow-list, sensitive host
-  paths (`/etc`, `/var/run` incl. the docker socket, `/dev`, `/proc`, `/System`,
-  `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.container`, ...) are
-  **always** denied, even inside an allowed root.
+  under `CONTAINER_MCP_ALLOWED_MOUNTS` or under a `--bind` target (see
+  _Workspace trust_ below). Named volumes (`name:/path`) and anonymous volumes
+  are always allowed. On top of the allow-list, sensitive host paths (`/etc`,
+  `/var/run` incl. the docker socket, `/dev`, `/proc`, `/System`, `~/.ssh`,
+  `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.container`, ...) are **always** denied,
+  even inside an allowed root.
 - **No host environment inheritance.** A bare `-e KEY` (or `--build-arg KEY`)
   would copy a host variable into the container; it is rejected unless the key
   is explicitly allow-listed in `CONTAINER_MCP_ENV_INHERIT`. Use `KEY=VALUE`.
@@ -52,7 +58,14 @@ arguments, and positional values starting with `-` are rejected. On top of that:
 - **Read-only mode.** `CONTAINER_MCP_READ_ONLY=true` registers only the
   read-only tools (list, logs, inspect, stats, image list).
 - **Build confinement.** Build contexts and Dockerfile paths must stay inside
-  `CONTAINER_MCP_ALLOWED_ROOTS` when set.
+  `CONTAINER_MCP_ALLOWED_ROOTS` when set (bind targets are exempt, see
+  _Workspace trust_ below).
+- **Workspace trust.** The host side of every `--bind` mount is treated as the
+  agent's own working area: paths under it may be used as build contexts,
+  Dockerfiles, env files and bind-mount sources even when they sit under a
+  sensitive prefix or outside `CONTAINER_MCP_ALLOWED_ROOTS`. The rationale: the
+  agent already owns that data through its own filesystem mount, so the
+  container tools add no new capability. The opt-out is simple — don't bind it.
 - **Output is capped** (100 KB, `truncated` flag in the result) so a chatty
   container cannot flood the agent's context.
 
@@ -104,15 +117,17 @@ Register it in your MCP client:
 
 - **Read**: `container_list` (`all`, `format`), `container_logs` (`name`, `tail`
   default 200, `since` docker-only, `follow`), `container_inspect` (env
-  redacted), `container_stats` (`name` optional), `image_list` (`format`)
+  redacted), `container_stats` (`name` optional), `image_list` (`format`),
+  `doctor` (backend runtime status + effective configuration)
 - **Write**: `image_build` (`context`, `dockerfile`, `tags`, `buildArgs`,
   `target`, `platform`, `noCache`, `pull`, `quiet`), `container_run` (`image`,
   `name`, `command`, `detach`, `rm`, `env`, `envFiles`, `volumes`, `mounts`,
   `publish`, `workdir`, `user`, `entrypoint`, `cpus`, `memory`, `network`,
-  `labels`, `readOnly`, `interactive`, `tty`), `container_exec` (`name`,
-  `command`, `detach`, `env`, `workdir`, `user`, `interactive`, `tty`),
-  `container_start`, `container_stop` (`time`), `container_rm` (`force`),
-  `image_rm` (`force`)
+  `labels`, `readOnly`, `interactive`, `tty`), `container_create` (same as
+  `container_run` minus `detach`/`rm`/`interactive`/`tty`; creates it stopped),
+  `container_exec` (`name`, `command`, `detach`, `env`, `workdir`, `user`,
+  `interactive`, `tty`), `container_start`, `container_stop` (`time`),
+  `container_rm` (`force`), `image_pull` (`image`), `image_rm` (`force`)
 
 Prefer `detach=true` for long-running services; a foreground `container_run` is
 bounded by a 2-minute timeout (the container may keep running detached from the
@@ -142,9 +157,14 @@ container-mcp-server --bind "/workspace:~/Developer/myproject"
 ```
 
 `CONTAINER_MCP_ALLOWED_ROOTS` / `CONTAINER_MCP_ALLOWED_MOUNTS` are applied
-_after_ translation, i.e. they list host-side paths. When a binding is active,
-the server announces the translation (naming only agent-side mount points) in
-its MCP `instructions`.
+_after_ translation, i.e. they list host-side paths. The host side of a binding
+is implicitly trusted (see _Workspace trust_ in the Security section): the
+natural `write Dockerfile → image_build .` workflow works without listing the
+session directory in any allow-list. When a binding is active, the server
+announces the translation (naming only agent-side mount points) in its MCP
+`instructions`. The `doctor` tool reports the effective policy — runtime status,
+allow-lists, modes — so an agent can inspect it instead of probing with failing
+calls.
 
 ## Testing
 
@@ -152,9 +172,11 @@ its MCP `instructions`.
 go test ./...
 ```
 
-The test suite covers flag-injection rejection, env-inheritance and bind-mount
-allow/deny rules (including sensitive host paths), image allow-listing, path
-translation, and inspect env redaction.
+The test suite covers argv pinning for both backends (including dash-prefixed
+command passthrough, create and pull), env-inheritance and bind-mount allow/deny
+rules (including sensitive host paths), symlink canonicalization, workspace
+trust, policy error messages, image allow-listing, path translation, and inspect
+env redaction.
 
 ## Contributing
 
