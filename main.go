@@ -110,7 +110,7 @@ Prefer detach=true for long-running services; a foreground run is bounded by a t
 		}, containerRun)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "container_exec",
-			Description: "Execute a command inside a running container. Same env guardrails as container_run (KEY=VALUE only, no host-env inheritance).",
+			Description: "Execute a command inside a running container. env entries must be KEY=VALUE; a bare KEY would inherit a host environment variable and is rejected unless the key is allow-listed in CONTAINER_MCP_ENV_INHERIT.",
 		}, containerExec)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "container_start",

@@ -13,7 +13,7 @@ type buildIn struct {
 	Context    string   `json:"context"` // build context directory
 	Dockerfile string   `json:"dockerfile,omitempty"`
 	Tags       []string `json:"tags,omitempty"`
-	BuildArgs  []string `json:"buildArgs,omitempty"` // key=value; bare key rejected like env
+	BuildArgs  []string `json:"buildArgs,omitempty" jsonschema:"Build args as KEY=VALUE entries; a bare key would inherit a host variable and is rejected unless allow-listed in CONTAINER_MCP_ENV_INHERIT"`
 	NoCache    bool     `json:"noCache,omitempty"`
 	Target     string   `json:"target,omitempty"`
 	Platform   string   `json:"platform,omitempty"`
@@ -104,11 +104,11 @@ type runIn struct {
 	Rm          bool     `json:"rm,omitempty"`
 	Interactive bool     `json:"interactive,omitempty"`
 	Tty         bool     `json:"tty,omitempty"`
-	Env         []string `json:"env,omitempty"`      // KEY=VALUE only; bare KEY rejected
-	EnvFiles    []string `json:"envFiles,omitempty"` // host files, validated
-	Volumes     []string `json:"volumes,omitempty"`  // -v specs, host paths validated
-	Mounts      []string `json:"mounts,omitempty"`   // --mount specs, bind sources validated
-	Publish     []string `json:"publish,omitempty"`  // -p specs
+	Env         []string `json:"env,omitempty" jsonschema:"Environment variables as KEY=VALUE entries; a bare KEY would inherit a host environment variable and is rejected unless the key is allow-listed in CONTAINER_MCP_ENV_INHERIT"`
+	EnvFiles    []string `json:"envFiles,omitempty" jsonschema:"host --env-file paths; must be existing regular files inside CONTAINER_MCP_ALLOWED_ROOTS (when set) and never under a sensitive host path"`
+	Volumes     []string `json:"volumes,omitempty" jsonschema:"-v specs; named and anonymous volumes are fine, host-path sources must be under CONTAINER_MCP_ALLOWED_MOUNTS (when set) and never under a sensitive host path"`
+	Mounts      []string `json:"mounts,omitempty" jsonschema:"--mount specs; bind-mount sources follow the same rules as volumes, tmpfs mounts carry no host data"`
+	Publish     []string `json:"publish,omitempty"` // -p specs
 	Workdir     string   `json:"workdir,omitempty"`
 	User        string   `json:"user,omitempty"`
 	Entrypoint  string   `json:"entrypoint,omitempty"`
@@ -235,7 +235,7 @@ type execIn struct {
 	Name        string   `json:"name"`
 	Command     []string `json:"command"`
 	Detach      bool     `json:"detach,omitempty"`
-	Env         []string `json:"env,omitempty"`
+	Env         []string `json:"env,omitempty" jsonschema:"Environment variables as KEY=VALUE entries; a bare KEY would inherit a host environment variable and is rejected unless the key is allow-listed in CONTAINER_MCP_ENV_INHERIT"`
 	Workdir     string   `json:"workdir,omitempty"`
 	User        string   `json:"user,omitempty"`
 	Interactive bool     `json:"interactive,omitempty"`
