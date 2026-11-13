@@ -150,6 +150,9 @@ func containerRun(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp
 	if err := rejectFlags("label", in.Labels); err != nil {
 		return nil, textOut{}, err
 	}
+	if err := rejectFlags("command", in.Command); err != nil {
+		return nil, textOut{}, err
+	}
 	// network=host would expose host services to the container and let it
 	// bind host ports; the typed argv below never emits --privileged,
 	// --pid/--userns/--ipc=host, --publish-socket or --ssh either.
@@ -218,9 +221,14 @@ func containerRun(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp
 	}
 	args = append(args, in.Image)
 	if len(in.Command) > 0 {
-		// `--` stops option parsing so command arguments that start with
-		// '-' reach the container instead of being read as CLI flags.
-		args = append(args, "--")
+		// Docker consumes `--` as end-of-options, so command arguments that
+		// start with '-' reach the container instead of the CLI flag parser.
+		// The Apple container CLI passes `--` through into the guest argv,
+		// where the process would then be named `--`, so it is only emitted
+		// for Docker.
+		if cli == backendDocker {
+			args = append(args, "--")
+		}
 		args = append(args, in.Command...)
 	}
 
@@ -255,6 +263,9 @@ func containerExec(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*m
 	if err := validateEnvList(in.Env); err != nil {
 		return nil, textOut{}, fmt.Errorf("env: %w", err)
 	}
+	if err := rejectFlags("command", in.Command); err != nil {
+		return nil, textOut{}, err
+	}
 
 	args := []string{"exec"}
 	if in.Detach {
@@ -275,7 +286,11 @@ func containerExec(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*m
 	if in.Tty {
 		args = append(args, "-t")
 	}
-	args = append(args, in.Name, "--")
+	args = append(args, in.Name)
+	// Only Docker consumes the `--` separator; see containerRun.
+	if cli == backendDocker {
+		args = append(args, "--")
+	}
 	args = append(args, in.Command...)
 
 	out, err := runText(ctx, 0, args...)
