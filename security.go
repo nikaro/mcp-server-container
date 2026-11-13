@@ -29,7 +29,7 @@ type pathBind struct{ from, to string }
 // each "/container[:/host]"; when the host side is omitted it defaults to the
 // server's working directory.
 func setBind(specs string) error {
-	for _, spec := range strings.Split(specs, ",") {
+	for spec := range strings.SplitSeq(specs, ",") {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
 			continue
@@ -289,7 +289,7 @@ func validateMountSpec(spec string) error {
 		return err
 	}
 	kv := map[string]string{}
-	for _, pair := range strings.Split(spec, ",") {
+	for pair := range strings.SplitSeq(spec, ",") {
 		k, v, ok := strings.Cut(pair, "=")
 		if !ok {
 			return fmt.Errorf("invalid mount spec %q: expected key=value pairs", spec)
@@ -320,7 +320,7 @@ var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 func envInheritAllowList() map[string]bool {
 	v := os.Getenv("CONTAINER_MCP_ENV_INHERIT")
 	out := map[string]bool{}
-	for _, k := range strings.Split(v, ",") {
+	for k := range strings.SplitSeq(v, ",") {
 		if k = strings.TrimSpace(k); k != "" {
 			out[k] = true
 		}
@@ -386,7 +386,7 @@ func allowedImagePrefixes() []string {
 		return nil
 	}
 	var out []string
-	for _, p := range strings.Split(v, ",") {
+	for p := range strings.SplitSeq(v, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}

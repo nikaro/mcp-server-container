@@ -93,8 +93,7 @@ func runCLI(ctx context.Context, b backend, timeout time.Duration, args ...strin
 	if err == nil {
 		return out, truncated, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return out, truncated, &cliError{bin: b.binary(), args: args, exit: exitErr.ExitCode(), stderr: errBuf.String()}
 	}
 	return out, truncated, fmt.Errorf("%s %s: %w", b.binary(), strings.Join(args, " "), err)
@@ -118,8 +117,7 @@ func runCLIInDir(ctx context.Context, b backend, timeout time.Duration, dir stri
 	if err == nil {
 		return out, truncated, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return out, truncated, &cliError{bin: b.binary(), args: args, exit: exitErr.ExitCode(), stderr: errBuf.String()}
 	}
 	return out, truncated, fmt.Errorf("%s %s: %w", b.binary(), strings.Join(args, " "), err)
