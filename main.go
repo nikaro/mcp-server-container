@@ -105,17 +105,20 @@ func main() {
 			Name: "image_build",
 			Description: `Build an image from a build context directory (Dockerfile or Containerfile inside it).
 context and dockerfile must stay inside CONTAINER_MCP_ALLOWED_ROOTS when set (paths under a --bind mount point are always allowed); paths are translated through --bind first.
-tags (repeatable), buildArgs (key=value; a bare key would inherit a host variable and is rejected unless allow-listed in CONTAINER_MCP_ENV_INHERIT), target, platform, noCache, pull, quiet.`,
+dockerfile is either absolute (translated to the host view) or relative to the context directory (default: Dockerfile, then Containerfile, at the context root).
+tags (repeatable), buildArgs (key=value; a bare key would inherit a host variable and is rejected unless allow-listed in CONTAINER_MCP_ENV_INHERIT), target, platform (os/arch[/variant]), noCache, pull, quiet.
+Builds can take many minutes and may outlive the MCP client's own tool-call timeout (the server waits up to 15); when they do, build a small base image and run the heavy steps inside a detached container (container_run detach=true, then container_exec).`,
 		}, imageBuild)
 		mcp.AddTool(server, &mcp.Tool{
 			Name: "container_run",
 			Description: `Run a container from an image, optionally with a command override.
 Security guardrails: host bind mounts (volumes/mounts with a host path source) are rejected unless the path is under CONTAINER_MCP_ALLOWED_MOUNTS and never if under a sensitive host path (/, /etc, /var/run, ~/.ssh, ...); named volumes are always fine. Bare env entries (-e KEY, which would inherit a host variable) are rejected unless the key is in CONTAINER_MCP_ENV_INHERIT; use KEY=VALUE. envFiles must be readable files inside CONTAINER_MCP_ALLOWED_ROOTS. network=host is rejected. When CONTAINER_MCP_ALLOWED_IMAGES is set, the image must match one of its prefixes.
+platform (os/arch[/variant], e.g. linux/amd64 on an arm64 host) selects the image variant for multi-platform images.
 Prefer detach=true for long-running services; a foreground run is bounded by a timeout and the container may keep running detached from the client.`,
 		}, containerRun)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "container_exec",
-			Description: "Execute a command inside a running container. env entries must be KEY=VALUE; a bare KEY would inherit a host environment variable and is rejected unless the key is allow-listed in CONTAINER_MCP_ENV_INHERIT.",
+			Description: "Execute a command inside a running container. env entries must be KEY=VALUE; a bare KEY would inherit a host environment variable and is rejected unless the key is allow-listed in CONTAINER_MCP_ENV_INHERIT. A foreground exec is bounded by a timeout and can outlive the MCP client's own tool-call timeout: for long commands, start them in the background writing output to a file under a bind mount (sh -c 'nohup cmd > /work/log 2>&1 &') and poll the file, or use container_logs.",
 		}, containerExec)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "container_start",
@@ -137,11 +140,11 @@ Prefer detach=true for long-running services; a foreground run is bounded by a t
 		}, imageRm)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "container_create",
-			Description: `Create a stopped container from an image without running it (same options as container_run minus detach/rm/interactive/tty); start it later with container_start. Same guardrails as container_run.`,
+			Description: `Create a stopped container from an image without running it (same options as container_run minus detach/rm/interactive/tty, including platform); start it later with container_start. Same guardrails as container_run.`,
 		}, containerCreate)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "image_pull",
-			Description: `Pull an image into the local store without creating or starting anything. Same image allow-list as container_run (CONTAINER_MCP_ALLOWED_IMAGES).`,
+			Description: `Pull an image into the local store without creating or starting anything, optionally limiting to one platform (os/arch[/variant]) of a multi-platform image. Same image allow-list as container_run (CONTAINER_MCP_ALLOWED_IMAGES).`,
 		}, imagePull)
 	}
 

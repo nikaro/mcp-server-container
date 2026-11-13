@@ -61,21 +61,24 @@ func imageBuild(ctx context.Context, req *mcp.CallToolRequest, in buildIn) (*mcp
 		args = append(args, "-t", t)
 	}
 	if in.Dockerfile != "" {
-		dfHost, err := hostPath(in.Dockerfile)
-		if err != nil {
-			return nil, textOut{}, fmt.Errorf("invalid dockerfile: %w", err)
-		}
+		// An absolute dockerfile is translated to the host view (the same
+		// path the checks below run against); a relative one is resolved by
+		// the CLI against the context directory, which runCLI chdirs into.
+		df := in.Dockerfile
 		if filepath.IsAbs(in.Dockerfile) {
+			dfHost, err := hostPath(in.Dockerfile)
+			if err != nil {
+				return nil, textOut{}, fmt.Errorf("invalid dockerfile: %w", err)
+			}
 			if err := checkNotDenied("dockerfile", dfHost); err != nil {
 				return nil, textOut{}, err
 			}
 			if err := checkWithinAllowedRoots("dockerfile", dfHost); err != nil {
 				return nil, textOut{}, err
 			}
+			df = dfHost
 		}
-		// A relative dockerfile path is resolved by the CLI against the
-		// context directory, which runCLI chdirs into below.
-		args = append(args, "-f", in.Dockerfile)
+		args = append(args, "-f", df)
 	}
 	for _, ba := range in.BuildArgs {
 		args = append(args, "--build-arg", ba)
@@ -122,6 +125,7 @@ type runSpec struct {
 	Network    string   `json:"network,omitempty"`
 	Labels     []string `json:"labels,omitempty"`
 	ReadOnly   bool     `json:"readOnly,omitempty"`
+	Platform   string   `json:"platform,omitempty" jsonschema:"--platform value (os/arch[/variant], e.g. linux/amd64) selecting the image variant for multi-platform images"`
 }
 
 type runIn struct {
@@ -163,6 +167,9 @@ func validateRunSpec(s *runSpec) error {
 			return fmt.Errorf("mounts: %w", err)
 		}
 	}
+	if err := rejectFlag("platform", s.Platform); err != nil {
+		return err
+	}
 	if err := rejectFlags("publish", s.Publish); err != nil {
 		return err
 	}
@@ -196,10 +203,18 @@ func (s runSpec) optionArgs() ([]string, error) {
 		args = append(args, "--env-file", fh)
 	}
 	for _, v := range s.Volumes {
-		args = append(args, "-v", v)
+		tv, err := translateVolumeSpec(v)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-v", tv)
 	}
 	for _, m := range s.Mounts {
-		args = append(args, "--mount", m)
+		tm, err := translateMountSpec(m)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--mount", tm)
 	}
 	for _, p := range s.Publish {
 		args = append(args, "-p", p)
@@ -227,6 +242,9 @@ func (s runSpec) optionArgs() ([]string, error) {
 	}
 	if s.ReadOnly {
 		args = append(args, "--read-only")
+	}
+	if s.Platform != "" {
+		args = append(args, "--platform", s.Platform)
 	}
 	return args, nil
 }
@@ -308,7 +326,8 @@ func containerCreate(ctx context.Context, req *mcp.CallToolRequest, in createIn)
 }
 
 type pullIn struct {
-	Image string `json:"image"`
+	Image    string `json:"image"`
+	Platform string `json:"platform,omitempty" jsonschema:"--platform value (os/arch[/variant]) limiting the pull to one variant of a multi-platform image"`
 }
 
 // imagePull pulls an image without creating or starting anything (useful to
@@ -317,7 +336,14 @@ func imagePull(ctx context.Context, req *mcp.CallToolRequest, in pullIn) (*mcp.C
 	if err := validateImage(in.Image); err != nil {
 		return nil, textOut{}, err
 	}
-	args := append(cli.pullArgs(), in.Image)
+	if err := rejectFlag("platform", in.Platform); err != nil {
+		return nil, textOut{}, err
+	}
+	args := cli.pullArgs()
+	if in.Platform != "" {
+		args = append(args, "--platform", in.Platform)
+	}
+	args = append(args, in.Image)
 	out, truncated, err := runCLI(ctx, cli, buildTimeout, args...)
 	if err != nil {
 		return nil, textOut{}, err

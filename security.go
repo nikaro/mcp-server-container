@@ -95,7 +95,7 @@ func serverOptions() *mcp.ServerOptions {
 		// as the server summary in their system prompt.
 		opts.Instructions = "Container MCP server; tool path arguments are transparently translated from the agent's view of the filesystem to the host view.\n" +
 			"Mount points: " + strings.Join(roots, ", ") +
-			". Always pass paths as you see them; host-side paths are not exposed.\n" +
+			". Always pass paths as you see them — build contexts, Dockerfiles, volume and mount sources, env files are all translated; you never need to construct host-side paths.\n" +
 			"Paths under a mount point are trusted as build contexts, Dockerfiles, env files and bind-mount sources."
 	}
 	return opts
@@ -311,6 +311,41 @@ func isHostPathLike(s string) bool {
 	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~")
 }
 
+// translateVolumeSpec rewrites the host-path source of a -v/--volume spec
+// from the agent's view to the host view; named and anonymous volumes pass
+// through unchanged. validateVolumeSpec checks the source through the same
+// hostPath mapping, so what is validated is what the CLI receives.
+func translateVolumeSpec(spec string) (string, error) {
+	source, rest, ok := strings.Cut(spec, ":")
+	if !ok || !isHostPathLike(source) {
+		return spec, nil
+	}
+	host, err := hostPath(source)
+	if err != nil {
+		return "", fmt.Errorf("invalid volume source %q: %w", source, err)
+	}
+	return host + ":" + rest, nil
+}
+
+// translateMountSpec rewrites the source= field of a --mount spec from the
+// agent's view to the host view; tmpfs and named-volume mounts pass through
+// unchanged. Pairs other than source= are preserved verbatim.
+func translateMountSpec(spec string) (string, error) {
+	pairs := strings.Split(spec, ",")
+	for i, pair := range pairs {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || k != "source" || !isHostPathLike(v) {
+			continue
+		}
+		host, err := hostPath(v)
+		if err != nil {
+			return "", fmt.Errorf("invalid mount source %q: %w", v, err)
+		}
+		pairs[i] = "source=" + host
+	}
+	return strings.Join(pairs, ","), nil
+}
+
 // validateVolumeSpec validates a -v/--volume spec. Named volumes
 // (name:/dest) pass; host paths go through validateBindSource; an anonymous
 // volume (/dest) is a container path and passes.
@@ -342,6 +377,11 @@ func validateMountSpec(spec string) error {
 	for pair := range strings.SplitSeq(spec, ",") {
 		k, v, ok := strings.Cut(pair, "=")
 		if !ok {
+			// Both CLIs spell the read-only toggle as a bare `readonly` field.
+			if pair == "readonly" {
+				kv["readonly"] = ""
+				continue
+			}
 			return fmt.Errorf("invalid mount spec %q: expected key=value pairs", spec)
 		}
 		kv[k] = v

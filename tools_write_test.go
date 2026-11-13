@@ -256,3 +256,132 @@ func TestImageBuildContextValidated(t *testing.T) {
 		t.Fatalf("error should say the context is not a directory, got: %v", err)
 	}
 }
+
+// setTestBind binds /workspace to a fresh temp dir for one test; paths under
+// the bind target are trusted, so no allow-list env is needed.
+func setTestBind(t *testing.T) string {
+	t.Helper()
+	host := t.TempDir()
+	binds = []pathBind{{from: "/workspace", to: canonicalPath(host)}}
+	t.Cleanup(func() { binds = nil })
+	return host
+}
+
+// TestVolumeMountTranslation pins the agent→host translation of volume and
+// mount sources: what validateBindSource checks must be exactly what the CLI
+// receives, or agent-view paths pass validation and then fail at runtime.
+func TestVolumeMountTranslation(t *testing.T) {
+	fakeCLI(t)
+	cli = backendContainer
+	host := setTestBind(t)
+
+	_, out, err := containerRun(context.Background(), nil, runIn{runSpec: runSpec{
+		Image:   "alpine:latest",
+		Volumes: []string{"/workspace:/work", "data:/vol", "/anon", "/workspace/sub:/sub:ro"},
+		Mounts:  []string{"type=bind,source=/workspace,target=/work,readonly", "type=tmpfs,target=/scratch"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := argv(t, out.Output)
+	want := []string{
+		"run",
+		"-v", host + ":/work",
+		"-v", "data:/vol",
+		"-v", "/anon",
+		"-v", host + "/sub:/sub:ro",
+		"--mount", "type=bind,source=" + host + ",target=/work,readonly",
+		"--mount", "type=tmpfs,target=/scratch",
+		"alpine:latest",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+}
+
+// TestImageBuildDockerfileTranslation pins that an absolute dockerfile path
+// is translated to the host view before reaching the CLI, while a relative
+// one stays relative so the CLI resolves it against the context directory.
+func TestImageBuildDockerfileTranslation(t *testing.T) {
+	fakeCLI(t)
+	cli = backendContainer
+	host := setTestBind(t)
+
+	_, out, err := imageBuild(context.Background(), nil, buildIn{
+		Context: "/workspace", Dockerfile: "/workspace/docker/Dockerfile",
+		Tags: []string{"img:latest"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"build", "-t", "img:latest", "-f", host + "/docker/Dockerfile", host}
+	if got := argv(t, out.Output); !slices.Equal(got, want) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+
+	_, out, err = imageBuild(context.Background(), nil, buildIn{
+		Context: "/workspace", Dockerfile: "docker/Dockerfile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"build", "-f", "docker/Dockerfile", host}
+	if got := argv(t, out.Output); !slices.Equal(got, want) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+}
+
+// TestPlatformArgv pins the --platform mapping for run, create and pull on
+// both backends (docker and the Apple container CLI both spell it
+// --platform os/arch[/variant]).
+func TestPlatformArgv(t *testing.T) {
+	fakeCLI(t)
+
+	for _, b := range []backend{backendDocker, backendContainer} {
+		t.Run(string(b), func(t *testing.T) {
+			cli = b
+			_, out, err := containerRun(context.Background(), nil, runIn{runSpec: runSpec{
+				Image: "alpine:latest", Platform: "linux/amd64",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := argv(t, out.Output); !slices.Contains(got, "linux/amd64") ||
+				!slices.Contains(got, "--platform") {
+				t.Errorf("run argv missing --platform: %q", got)
+			}
+
+			_, out, err = containerCreate(context.Background(), nil, createIn{runSpec: runSpec{
+				Image: "alpine:latest", Platform: "linux/amd64",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := argv(t, out.Output); !slices.Contains(got, "linux/amd64") ||
+				!slices.Contains(got, "--platform") {
+				t.Errorf("create argv missing --platform: %q", got)
+			}
+
+			_, out, err = imagePull(context.Background(), nil, pullIn{Image: "alpine:latest", Platform: "linux/amd64"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"--platform", "linux/amd64"}
+			if b == backendContainer {
+				want = append([]string{"image", "pull"}, want...)
+			} else {
+				want = append([]string{"pull"}, want...)
+			}
+			want = append(want, "alpine:latest")
+			if got := argv(t, out.Output); !slices.Equal(got, want) {
+				t.Errorf("pull argv = %q, want %q", got, want)
+			}
+
+			// A flag-like platform value is rejected before the CLI runs.
+			fakeCLIErr(t, "unreachable")
+			if _, _, err := imagePull(context.Background(), nil, pullIn{Image: "alpine:latest", Platform: "--privileged"}); err == nil {
+				t.Fatal("flag-like platform must be rejected")
+			}
+		})
+	}
+}

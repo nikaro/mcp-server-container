@@ -119,19 +119,23 @@ Register it in your MCP client:
   default 200, `since` docker-only, `follow`), `container_inspect` (env
   redacted), `container_stats` (`name` optional), `image_list` (`format`),
   `doctor` (backend runtime status + effective configuration)
-- **Write**: `image_build` (`context`, `dockerfile`, `tags`, `buildArgs`,
-  `target`, `platform`, `noCache`, `pull`, `quiet`), `container_run` (`image`,
-  `name`, `command`, `detach`, `rm`, `env`, `envFiles`, `volumes`, `mounts`,
-  `publish`, `workdir`, `user`, `entrypoint`, `cpus`, `memory`, `network`,
-  `labels`, `readOnly`, `interactive`, `tty`), `container_create` (same as
-  `container_run` minus `detach`/`rm`/`interactive`/`tty`; creates it stopped),
-  `container_exec` (`name`, `command`, `detach`, `env`, `workdir`, `user`,
-  `interactive`, `tty`), `container_start`, `container_stop` (`time`),
-  `container_rm` (`force`), `image_pull` (`image`), `image_rm` (`force`)
+- **Write**: `image_build` (`context`, `dockerfile` — absolute (translated) or
+  relative to the context directory, `tags`, `buildArgs`, `target`, `platform`,
+  `noCache`, `pull`, `quiet`), `container_run` (`image`, `name`, `command`,
+  `detach`, `rm`, `env`, `envFiles`, `volumes`, `mounts`, `publish`, `workdir`,
+  `user`, `entrypoint`, `cpus`, `memory`, `network`, `labels`, `readOnly`,
+  `platform`, `interactive`, `tty`), `container_create` (same as `container_run`
+  minus `detach`/`rm`/`interactive`/`tty`; creates it stopped), `container_exec`
+  (`name`, `command`, `detach`, `env`, `workdir`, `user`, `interactive`, `tty`),
+  `container_start`, `container_stop` (`time`), `container_rm` (`force`),
+  `image_pull` (`image`, `platform`), `image_rm` (`force`)
 
 Prefer `detach=true` for long-running services; a foreground `container_run` is
 bounded by a 2-minute timeout (the container may keep running detached from the
-client). Builds get a 15-minute timeout.
+client). Builds get a 15-minute timeout — but note that MCP clients often time
+out individual tool calls much sooner; when a build does not fit, build a small
+base image and run the heavy steps inside a detached container
+(`container_run detach=true`, then `container_exec`).
 
 ## Configuration
 
@@ -150,7 +154,8 @@ client). Builds get a 15-minute timeout.
 
 When the calling agent runs in a container that mounts the host filesystem under
 a different path (e.g. `/workspace` vs `~/Developer/myproject`), set a binding
-so every tool input path is translated transparently:
+so every tool input path is translated transparently — build contexts,
+Dockerfiles, env files, and the host side of `volumes`/`mounts` specs:
 
 ```bash
 container-mcp-server --bind "/workspace:~/Developer/myproject"
