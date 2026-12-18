@@ -250,17 +250,15 @@ func (s runSpec) optionArgs() ([]string, error) {
 }
 
 // appendCommand appends the container command argv. Both backends treat the
-// command as passthrough after the image (docker via the `--` end-of-options
-// separator; the Apple container CLI declares the command argument with
-// .captureForPassthrough, so dash-prefixed elements like sh's `-c` are safe —
-// but for that same reason it passes `--` through into the guest argv, where
-// the process would then be named `--`).
+// command as passthrough after the image with no end-of-options separator:
+// docker stops flag parsing at the image, and the Apple container CLI declares
+// the command argument with .captureForPassthrough, so dash-prefixed elements
+// like sh's `-c` are safe — while a `--` would be passed through into the
+// guest argv (docker CLI >= 29 and the Apple CLI alike), where the process
+// would then be named `--`.
 func appendCommand(args []string, command []string) []string {
 	if len(command) == 0 {
 		return args
-	}
-	if cli == backendDocker {
-		args = append(args, "--")
 	}
 	return append(args, command...)
 }
@@ -395,12 +393,7 @@ func containerExec(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*m
 	if in.Tty {
 		args = append(args, "-t")
 	}
-	args = append(args, in.Name)
-	// Only Docker consumes the `--` separator; see containerRun.
-	if cli == backendDocker {
-		args = append(args, "--")
-	}
-	args = append(args, in.Command...)
+	args = append(append(args, in.Name), in.Command...)
 
 	out, err := runText(ctx, 0, args...)
 	if err != nil {

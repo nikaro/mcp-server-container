@@ -49,55 +49,12 @@ func argv(t *testing.T, out string) []string {
 	return args
 }
 
-// TestCommandSeparator pins the argv shape around the command. Docker needs
-// the `--` end-of-options separator; the Apple container CLI must not get
-// one, because it passes `--` through into the guest argv and the guest-side
-// executor then fails with "failed to find target executable --".
-func TestCommandSeparator(t *testing.T) {
-	fakeCLI(t)
-
-	for _, b := range []backend{backendDocker, backendContainer} {
-		t.Run(string(b)+"/run", func(t *testing.T) {
-			cli = b
-			_, out, err := containerRun(context.Background(), nil,
-				runIn{runSpec: runSpec{Image: "alpine:latest", Command: []string{"echo", "hi"}}, Rm: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := []string{"run", "--rm", "alpine:latest"}
-			if b == backendDocker {
-				want = append(want, "--")
-			}
-			want = append(want, "echo", "hi")
-			if got := argv(t, out.Output); !slices.Equal(got, want) {
-				t.Errorf("argv = %q, want %q", got, want)
-			}
-		})
-		t.Run(string(b)+"/exec", func(t *testing.T) {
-			cli = b
-			_, out, err := containerExec(context.Background(), nil,
-				execIn{Name: "c1", Command: []string{"echo", "hi"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := []string{"exec", "c1"}
-			if b == backendDocker {
-				want = append(want, "--")
-			}
-			want = append(want, "echo", "hi")
-			if got := argv(t, out.Output); !slices.Equal(got, want) {
-				t.Errorf("argv = %q, want %q", got, want)
-			}
-		})
-	}
-}
-
-// TestCommandDashElementsPassthrough pins the passthrough semantics of the
-// command payload: dash-prefixed elements like sh's `-c` must reach the CLI
-// argv verbatim (docker: after the `--` separator; Apple: the CLI declares
-// the command argument with captureForPassthrough), so compound commands
-// such as `sh -c` are not blocked at the MCP layer.
-func TestCommandDashElementsPassthrough(t *testing.T) {
+// TestCommandPassthrough pins the passthrough semantics of the command
+// payload: it is appended verbatim after the image/container name, with no
+// end-of-options separator (docker CLI >= 29 and the Apple container CLI both
+// pass `--` through into the guest argv, where the process would be named
+// `--`), so dash-prefixed elements like sh's `-c` reach the CLI unchanged.
+func TestCommandPassthrough(t *testing.T) {
 	fakeCLI(t)
 
 	for _, b := range []backend{backendDocker, backendContainer} {
@@ -108,11 +65,7 @@ func TestCommandDashElementsPassthrough(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"run", "alpine:latest"}
-			if b == backendDocker {
-				want = append(want, "--")
-			}
-			want = append(want, "sh", "-c", "echo hi")
+			want := []string{"run", "alpine:latest", "sh", "-c", "echo hi"}
 			if got := argv(t, out.Output); !slices.Equal(got, want) {
 				t.Errorf("argv = %q, want %q", got, want)
 			}
@@ -124,11 +77,7 @@ func TestCommandDashElementsPassthrough(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"exec", "c1"}
-			if b == backendDocker {
-				want = append(want, "--")
-			}
-			want = append(want, "sh", "-c", "echo hi")
+			want := []string{"exec", "c1", "sh", "-c", "echo hi"}
 			if got := argv(t, out.Output); !slices.Equal(got, want) {
 				t.Errorf("argv = %q, want %q", got, want)
 			}
@@ -152,11 +101,7 @@ func TestContainerCreateArgv(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"create", "--name", "c1", "-e", "A=b", "--read-only", "alpine:latest"}
-			if b == backendDocker {
-				want = append(want, "--")
-			}
-			want = append(want, "sh", "-c", "echo")
+			want := []string{"create", "--name", "c1", "-e", "A=b", "--read-only", "alpine:latest", "sh", "-c", "echo"}
 			if got := argv(t, out.Output); !slices.Equal(got, want) {
 				t.Errorf("argv = %q, want %q", got, want)
 			}

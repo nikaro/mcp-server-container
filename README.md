@@ -24,13 +24,14 @@ through logs/exec/inspect.
 
 ## Security
 
-All arguments are passed as a real argv (no shell), `--` separates command
-arguments, and `-`-prefixed positionals (names, images, tags, publish/label
-specs, ...) are rejected. The command payload itself is the exception: it
-reaches the CLI verbatim (docker via the `--` separator; the Apple container CLI
-declares it as a passthrough argument), so compound commands like `sh -c` work.
-Paths are canonicalized (symlinks resolved) before every policy check, so the
-same directory always gets the same verdict under any spelling. On top of that:
+All arguments are passed as a real argv (no shell), and `-`-prefixed positionals
+(names, images, tags, publish/label specs, ...) are rejected. The command
+payload itself is the exception: it is appended after the image or container
+name verbatim, with no end-of-options separator (docker CLI >= 29 and the Apple
+container CLI both pass `--` through into the guest argv), so compound commands
+like `sh -c` work. Paths are canonicalized (symlinks resolved) before every
+policy check, so the same directory always gets the same verdict under any
+spelling. On top of that:
 
 - **Host bind mounts are denied by default.** `-v /host/path:/x` and
   `--mount type=bind,source=/host/path,...` are rejected unless the source is
